@@ -24,6 +24,7 @@ from git_deploy.ftp_hybrid import (
     FTPPendingPhase,
     pending_local_manifest_hash,
     pending_path,
+    pending_stage_root,
     publish_verified_bytes,
     serialize_pending,
 )
@@ -44,7 +45,12 @@ from git_deploy.hybrid import (
     serialize_ownership,
     write_recovery,
 )
-from git_deploy.manifest import ManifestEntry, StateStore, hash_file, new_state
+from git_deploy.manifest import (
+    ManifestEntry,
+    StateStore,
+    hash_file,
+    new_state,
+)
 from git_deploy.planner import (
     DeploymentPlan,
     ExplicitRecoveryPlan,
@@ -756,7 +762,7 @@ def _write_ftp_pending(transport: FTPTransport, pending: FTPHybridPending) -> No
     publish_verified_bytes(
         transport,
         stage_path=(
-            f".git-deploy/ftp-hybrid/stage/{pending.deployment_id}/.pending.json"
+            f"{pending_stage_root(pending)}/.pending.json"
         ),
         final_path=pending_path(pending.mapping),
         data=serialize_pending(pending),
@@ -777,7 +783,7 @@ def _cleanup_ftp_hybrid_pending(
         ``None`` after current protected state is gone. Sibling Stages are preserved.
     """
 
-    stage_root = f".git-deploy/ftp-hybrid/stage/{pending.deployment_id}"
+    stage_root = pending_stage_root(pending)
     transport.remove_tree(stage_root)
     transport.delete_typed(pending_path(pending.mapping))
     try:
@@ -1297,12 +1303,15 @@ def execute_recovery_plan(
     if isinstance(plan, FTPRecoveryPlan):
         if not isinstance(transport, FTPTransport):
             raise PlanError("FTP Hybrid recovery requires FTPTransport semantics")
-        validate_recovery_freshness(plan, transport)
+        validate_recovery_freshness(plan, transport, state_store)
         pending = plan.pending
-        # Frozen Pending State remains authoritative for both post-commit phases.
+        # Frozen Pending State remains authoritative for every independent closeout.
         # Re-saving it makes cross-machine and deleted/stale local recovery converge.
         state_store.save(pending.next_state)
-        if pending.phase is FTPPendingPhase.OWNERSHIP_COMMITTED:
+        if pending.phase in {
+            FTPPendingPhase.PRUNED,
+            FTPPendingPhase.OWNERSHIP_COMMITTED,
+        }:
             pending = pending.with_phase(FTPPendingPhase.STATE_COMPLETE)
             _write_ftp_pending(transport, pending)
         try:

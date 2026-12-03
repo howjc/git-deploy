@@ -20,22 +20,28 @@ from git_deploy.config import (
 )
 from git_deploy.errors import PlanError, StaleRemotePlanError
 from git_deploy.ftp_hybrid import (
+    FTP_PENDING_SCHEMA,
     FTPHybridCapabilities,
     FTPHybridPending,
     FTPPendingPhase,
     FTPRemoteTree,
+    is_committed_pruned,
     load_capability_profile,
     pending_local_manifest_hash,
+    pending_stage_root,
     read_pending,
     scan_ftp_tree,
+    validate_pending_ownership_phase,
     validate_pending_resume,
     validate_remote_root_aliases,
 )
 from git_deploy.git import GitEntry, GitRepository
 from git_deploy.hybrid import (
+    HybridDirectoryManifest,
     HybridLocalManifest,
     HybridBackend,
     HybridOwnership,
+    HybridRootFile,
     HybridRecoveryOutcome,
     HybridRecoveryRecord,
     RecoveryPhase,
@@ -53,11 +59,16 @@ from git_deploy.hybrid import (
 from git_deploy.manifest import (
     ManifestEntry,
     ScannedOutput,
+    StateStore,
     TargetState,
     scan_outputs,
     target_state_hash,
 )
-from git_deploy.transports.base import RemotePathType, Transport
+from git_deploy.transports.base import (
+    RemotePathType,
+    Transport,
+    is_stable_remote_component,
+)
 from git_deploy.transports.ftp import FTPTransport
 
 Origin = Literal["source", "output"]
@@ -218,6 +229,7 @@ class FTPRecoveryPlan:
     remote: str
     expected_ownership_hash: str
     pending: FTPHybridPending
+    remote_trees: tuple[FTPRemoteTree, ...] = ()
 
     @property
     def record(self) -> FTPHybridPending:
@@ -232,7 +244,8 @@ class FTPRecoveryPlan:
         return HybridRecoveryOutcome(
             ownership_committed=True,
             commands_pending=False,
-            state_pending=self.pending.phase is FTPPendingPhase.OWNERSHIP_COMMITTED,
+            state_pending=self.pending.phase
+            in {FTPPendingPhase.PRUNED, FTPPendingPhase.OWNERSHIP_COMMITTED},
             cleanup_pending=True,
         )
 
@@ -1110,6 +1123,198 @@ def _complete_ftp_remote_plan(
     return replace(plan, hybrid=completed)
 
 
+def _validate_ftp_recovery_output_path(path: str) -> None:
+    """Reject one frozen Hybrid path that could alias or enter internal state."""
+
+    candidate = PurePosixPath(path)
+    if (
+        not path
+        or candidate.as_posix() != path
+        or candidate.is_absolute()
+        or not candidate.parts
+        or any(not is_stable_remote_component(part) for part in candidate.parts)
+        or candidate.parts[0] == ".git-deploy"
+    ):
+        raise PlanError(f"FTP Hybrid recovery has an unsafe frozen output path: {path!r}")
+
+
+def _scan_ftp_recovery_structure(
+    transport: FTPTransport,
+    pending: FTPHybridPending,
+    ownership: HybridOwnership | None,
+) -> tuple[FTPRemoteTree, ...]:
+    """Read the complete managed tree structure without downloading file bytes."""
+
+    if pending.schema != FTP_PENDING_SCHEMA:
+        return ()
+    if ownership is None:
+        raise PlanError("FTP Hybrid recovery lacks committed next Ownership")
+    root_files = set(ownership.root_files)
+    directories = set(ownership.directories)
+    if root_files & directories:
+        raise PlanError("FTP Hybrid recovery Ownership has an ambiguous managed path")
+    for name in root_files | directories:
+        _validate_ftp_recovery_output_path(name)
+
+    for path in pending.next_state.outputs:
+        candidate = PurePosixPath(path)
+        if not candidate.parts:
+            continue
+        first = candidate.parts[0]
+        if first in root_files:
+            _validate_ftp_recovery_output_path(path)
+            if path != first:
+                raise PlanError(
+                    "FTP Hybrid recovery assigns a managed root file as a directory: "
+                    f"{path!r}"
+                )
+        elif first in directories:
+            _validate_ftp_recovery_output_path(path)
+
+    for name in sorted(root_files):
+        if pending.next_state.outputs.get(name) is None:
+            raise PlanError(
+                f"FTP Hybrid recovery frozen State omits managed root file: {name}"
+            )
+        if transport.lstat(name) is not RemotePathType.FILE:
+            raise PlanError(
+                f"FTP Hybrid recovery managed root file is missing: {name}"
+            )
+
+    trees: list[FTPRemoteTree] = []
+    for name in sorted(directories):
+        if transport.lstat(name) is not RemotePathType.DIRECTORY:
+            raise PlanError(
+                f"FTP Hybrid recovery managed mirror directory is missing: {name}"
+            )
+        trees.append(scan_ftp_tree(transport, name))
+    return tuple(trees)
+
+
+def _remote_hybrid_manifest(
+    transport: FTPTransport,
+    pending: FTPHybridPending,
+    ownership: HybridOwnership,
+    remote_trees: tuple[FTPRemoteTree, ...],
+) -> HybridLocalManifest:
+    """Build a content-proven local-shaped manifest from the frozen remote tree."""
+
+    placeholder = Path(".ftp-recovery")
+    cache: dict[str, ManifestEntry] = {}
+
+    def read_entry(path: str) -> ManifestEntry:
+        """Stream one file once and return its exact content identity."""
+
+        cached = cache.get(path)
+        if cached is None:
+            expected = pending.next_state.outputs.get(path)
+            cached = transport.hash_file(
+                path,
+                max_bytes=expected.size if expected is not None else None,
+            )
+            cache[path] = cached
+        return cached
+
+    root_files: list[HybridRootFile] = []
+    for name in ownership.root_files:
+        root_files.append(
+            HybridRootFile(
+                name,
+                placeholder,
+                read_entry(name),
+            )
+        )
+    by_directory = {tree.root: tree for tree in remote_trees}
+    directories: list[HybridDirectoryManifest] = []
+    for name in ownership.directories:
+        tree = by_directory.get(name)
+        if tree is None:
+            raise PlanError(f"FTP Hybrid recovery lacks managed tree: {name}")
+        files: dict[str, ScannedOutput] = {}
+        total_size = 0
+        for relative in tree.files:
+            path = f"{name}/{relative}"
+            entry = read_entry(path)
+            files[relative] = ScannedOutput(placeholder, entry)
+            total_size += entry.size
+        directories.append(
+            HybridDirectoryManifest(
+                name,
+                placeholder,
+                files,
+                tree.directories,
+                len(files),
+                total_size,
+            )
+        )
+    for path, expected in pending.next_state.outputs.items():
+        _validate_ftp_recovery_output_path(path)
+        actual = read_entry(path)
+        if actual != expected:
+            raise PlanError(
+                f"FTP Hybrid recovery frozen output changed after PRUNED: {path}"
+            )
+    return HybridLocalManifest(
+        pending.mapping,
+        pending.remote,
+        tuple(root_files),
+        tuple(directories),
+    )
+
+
+def _validate_ftp_recovery_outputs(
+    transport: FTPTransport,
+    pending: FTPHybridPending,
+    ownership: HybridOwnership | None,
+    remote_trees: tuple[FTPRemoteTree, ...] | None = None,
+) -> None:
+    """Prove the complete remote Hybrid tree still matches the frozen Pending hash.
+
+    Schema 2 Pending already binds root files, every Mirror file and every empty
+    directory through ``local_manifest_hash``. Rebuilding that Hash from RETR
+    data also covers v1.7.3 markers whose nested State output keys are absent.
+    """
+
+    if pending.schema != FTP_PENDING_SCHEMA:
+        return
+    if ownership is None:
+        raise PlanError("FTP Hybrid recovery lacks committed next Ownership")
+    trees = remote_trees or _scan_ftp_recovery_structure(transport, pending, ownership)
+    remote_manifest = _remote_hybrid_manifest(transport, pending, ownership, trees)
+    actual_hash = pending_local_manifest_hash(
+        remote_manifest,
+        pending.next_state.outputs,
+    )
+    if actual_hash != pending.local_manifest_hash:
+        raise PlanError(
+            "FTP Hybrid recovery remote Hybrid tree does not match the frozen Pending "
+            "Manifest; manual inspection required"
+        )
+
+
+def _require_explicit_ftp_recovery_phase(
+    pending: FTPHybridPending,
+    ownership_snapshot: str,
+) -> None:
+    """Require a phase that explicit recovery can finish without local outputs."""
+
+    if pending.phase is FTPPendingPhase.PRUNED:
+        if not is_committed_pruned(pending, ownership_snapshot):
+            raise PlanError(
+                "FTP Hybrid Pending PRUNED cannot be closed by --recover until its "
+                "unambiguous next Ownership is committed; rerun the normal deployment"
+            )
+        return
+    if pending.phase not in {
+        FTPPendingPhase.OWNERSHIP_COMMITTED,
+        FTPPendingPhase.STATE_COMPLETE,
+    }:
+        raise PlanError(
+            "FTP Hybrid Pending still requires frozen local files; rerun the normal "
+            "deployment instead of --recover"
+        )
+
+
 def create_recovery_plan(
     config: Config,
     target: TargetConfig,
@@ -1146,7 +1351,7 @@ def create_recovery_plan(
             server_banner_hash=transport.server_banner_hash(),
         )
         validate_remote_root_aliases(transport, (("internal", ".git-deploy"),))
-        _, ownership_snapshot = read_ownership_snapshot(
+        ownership, ownership_snapshot = read_ownership_snapshot(
             transport,
             project_id=config.project_id,
             mapping=output.name,
@@ -1161,17 +1366,16 @@ def create_recovery_plan(
         )
         if pending is None:
             return None
-        if pending.phase not in {
-            FTPPendingPhase.OWNERSHIP_COMMITTED,
-            FTPPendingPhase.STATE_COMPLETE,
-        }:
-            raise PlanError(
-                "FTP Hybrid Pending still requires frozen local files; rerun the normal "
-                "deployment instead of --recover"
-            )
-        validate_pending_resume(
+        pending_stage_root(pending)
+        _require_explicit_ftp_recovery_phase(pending, ownership_snapshot)
+        validate_pending_ownership_phase(
             pending,
-            current_ownership_hash=ownership_snapshot,
+            ownership_snapshot,
+        )
+        remote_trees = (
+            _scan_ftp_recovery_structure(transport, pending, ownership)
+            if is_committed_pruned(pending, ownership_snapshot)
+            else ()
         )
         return FTPRecoveryPlan(
             target,
@@ -1181,6 +1385,7 @@ def create_recovery_plan(
             output.remote.as_posix(),
             ownership_snapshot,
             pending,
+            remote_trees,
         )
     validate_internal_paths(transport)
     records = read_recovery_records(
@@ -1235,7 +1440,8 @@ def render_recovery_plan(plan: ExplicitRecoveryPlan) -> str:
     if isinstance(plan, FTPRecoveryPlan):
         action = (
             "SAVE FROZEN STATE + CLEANUP"
-            if plan.pending.phase is FTPPendingPhase.OWNERSHIP_COMMITTED
+            if plan.pending.phase
+            in {FTPPendingPhase.PRUNED, FTPPendingPhase.OWNERSHIP_COMMITTED}
             else "CLEANUP"
         )
         lines = [
@@ -1635,15 +1841,50 @@ def _validate_ftp_remote_freshness(
             )
 
 
+def _read_frozen_ftp_ownership(plan: FTPRecoveryPlan, transport: FTPTransport) -> HybridOwnership | None:
+    """Read uncached Ownership and Pending; reject a changed deployment before touching State."""
+
+    transport.refresh_remote_metadata()
+    ownership, ownership_snapshot = read_ownership_snapshot(
+        transport,
+        project_id=plan.project_id,
+        mapping=plan.mapping,
+        remote=plan.remote,
+    )
+    if ownership_snapshot != plan.expected_ownership_hash:
+        raise StaleRemotePlanError(
+            "FTP Hybrid Ownership changed after recovery approval; rerun and review"
+        )
+    pending = read_pending(
+        transport,
+        project_id=plan.project_id,
+        mapping=plan.mapping,
+        remote=plan.remote,
+        target=plan.target,
+    )
+    if pending is None:
+        raise StaleRemotePlanError(
+            "FTP Hybrid Pending disappeared after recovery approval; rerun and review"
+        )
+    if pending != plan.pending:
+        raise StaleRemotePlanError(
+            "FTP Hybrid Pending changed after recovery approval; rerun and review"
+        )
+    pending_stage_root(pending)
+    return ownership
+
+
 def validate_recovery_freshness(
     plan: ExplicitRecoveryPlan,
     transport: Transport,
+    state_store: StateStore | None = None,
 ) -> HybridRecoveryOutcome:
     """Revalidate one Recovery-only plan immediately before mutation.
 
     Args:
         plan: User-reviewed Recovery facts.
         transport: Connected read-only transport.
+        state_store: Local State store gated immediately before a recovery write.
 
     Returns:
         Current outcome when record, Ownership, and phase facts are unchanged.
@@ -1665,36 +1906,42 @@ def validate_recovery_freshness(
             plan.target,
             server_banner_hash=transport.server_banner_hash(),
         )
-        transport.refresh_remote_metadata()
-        _, ownership_snapshot = read_ownership_snapshot(
-            transport,
-            project_id=plan.project_id,
-            mapping=plan.mapping,
-            remote=plan.remote,
-        )
-        if ownership_snapshot != plan.expected_ownership_hash:
-            raise StaleRemotePlanError(
-                "FTP Hybrid Ownership changed after recovery approval; rerun and review"
-            )
-        pending = read_pending(
-            transport,
-            project_id=plan.project_id,
-            mapping=plan.mapping,
-            remote=plan.remote,
-            target=plan.target,
-        )
-        if pending is None:
-            raise StaleRemotePlanError(
-                "FTP Hybrid Pending disappeared after recovery approval; rerun and review"
-            )
-        if pending != plan.pending:
-            raise StaleRemotePlanError(
-                "FTP Hybrid Pending changed after recovery approval; rerun and review"
-            )
-        validate_pending_resume(
+        ownership = _read_frozen_ftp_ownership(plan, transport)
+        pending = plan.pending
+        ownership_snapshot = plan.expected_ownership_hash
+        _require_explicit_ftp_recovery_phase(pending, ownership_snapshot)
+        validate_pending_ownership_phase(
             pending,
-            current_ownership_hash=ownership_snapshot,
+            ownership_snapshot,
         )
+        committed_pruned = is_committed_pruned(pending, ownership_snapshot)
+        remote_trees: tuple[FTPRemoteTree, ...] = ()
+        if committed_pruned:
+            remote_trees = _scan_ftp_recovery_structure(transport, pending, ownership)
+            if plan.remote_trees and remote_trees != plan.remote_trees:
+                raise StaleRemotePlanError(
+                    "FTP Hybrid recovery managed tree changed after plan approval"
+                )
+            if state_store is not None:
+                _validate_ftp_recovery_outputs(
+                    transport,
+                    pending,
+                    ownership,
+                    remote_trees,
+                )
+                # Hashing a large tree can outlive the old release. Re-bind the marker
+                # after the transfer so a concurrent successor keeps its State and Stage.
+                _read_frozen_ftp_ownership(plan, transport)
+        if committed_pruned and state_store is not None:
+            local_state = state_store.load(pending.next_state.target)
+            if (
+                local_state != pending.next_state
+                and target_state_hash(local_state) != pending.previous_state_hash
+            ):
+                raise PlanError(
+                    "FTP Hybrid recovery local State is neither the frozen previous "
+                    "nor frozen next State; refusing to overwrite a newer State"
+                )
         return plan.outcome
     validate_internal_paths(transport)
     records = read_recovery_records(

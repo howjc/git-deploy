@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from git_deploy.config import Config, TargetConfig, load_config, resolve_target_
 from git_deploy.deployer import TransportFactory
 from git_deploy.doctor import DoctorResult, run_doctor
 from git_deploy.errors import ConfigError, PlanError
+from git_deploy.ftp_hybrid import FTPHybridPending
 from git_deploy.git import GitRepository
 from git_deploy.hybrid import RecoveryPhase
 from git_deploy.lock import TargetLock
@@ -24,7 +26,7 @@ from git_deploy.planner import (
     render_recovery_plan,
 )
 from git_deploy.prepared import (
-    _reject_post_commit_ftp_pending,
+    preflight_ftp_pending,
     PreparedDeployment,
     PreparedRecovery,
     execute_prepared,
@@ -152,6 +154,7 @@ def prepare_workspace(
     full: bool,
     skip_build: bool,
     check_post_commit_pending: bool = False,
+    approve_recovery: Callable[[str, int], None] | None = None,
 ) -> tuple[str, tuple[PreparedDeployment, ...]]:
     """Preflight every repository, then build and freeze the whole workspace."""
 
@@ -169,11 +172,11 @@ def prepare_workspace(
             lock = TargetLock(item.target.runtime_dir, target)
             lock.acquire()
             locks.append(lock)
+        interrupted: dict[Path, FTPHybridPending] = {}
         if check_post_commit_pending:
-            # Complete every recovery-only FTP metadata check before the first
-            # workspace Build so a later repository cannot invalidate earlier work.
-            for item in preflight:
-                _reject_post_commit_ftp_pending(item.config, item.target)
+            interrupted = preflight_ftp_pending(
+                ((item.config, item.target) for item in preflight), approve_recovery,
+            )
         for index, item in enumerate(preflight):
             print(f"Preparing {item.repository.name}...")
             prepared.append(
@@ -186,7 +189,7 @@ def prepare_workspace(
                     prepared_config=item.config,
                     prepared_target=item.target,
                     prepared_lock=locks[index],
-                    check_post_commit_pending=False,
+                    expected_pending=interrupted.get(item.config.path),
                 )
             )
             locks[index] = None

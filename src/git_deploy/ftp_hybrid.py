@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import tempfile
 import time
@@ -29,6 +30,7 @@ MAX_CAPABILITY_PROFILE_BYTES = 64 * 1024
 MAX_PENDING_BYTES = 1024 * 1024
 MAX_SCAN_DEPTH = 64
 MAX_SCAN_ENTRIES = 200_000
+_STAGE_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
 
 
 @dataclass(frozen=True, slots=True)
@@ -701,6 +703,53 @@ def pending_path(mapping: str) -> str:
     return f".git-deploy/ftp-hybrid/pending/{mapping}.json"
 
 
+def pending_stage_root(pending: FTPHybridPending) -> str:
+    """Return the protected Stage root for a tool-generated deployment id.
+
+    Args:
+        pending: Validated forward-resume marker.
+
+    Returns:
+        Exact protected Stage path owned by this deployment.
+
+    Raises:
+        PlanError: If the deployment id could escape or alias an internal path.
+    """
+
+    if _STAGE_ID_RE.fullmatch(pending.deployment_id) is None:
+        raise PlanError(
+            "FTP Hybrid Pending deployment_id is not a safe tool-generated Stage id"
+        )
+    return f".git-deploy/ftp-hybrid/stage/{pending.deployment_id}"
+
+
+def is_committed_pruned(
+    pending: FTPHybridPending,
+    ownership_snapshot: str,
+) -> bool:
+    """Return whether a Schema 2 PRUNED marker can finish without local outputs.
+
+    PRUNED permits either the previous or next Ownership hash for normal forward
+    execution. Explicit recovery cannot reconstruct Ownership, so it may only
+    adopt a PRUNED marker when the remote bytes already match the exact next
+    hash. Equal previous/next hashes are ambiguous and therefore remain blocked.
+
+    Args:
+        pending: Validated forward-resume marker.
+        ownership_snapshot: SHA256 of the current remote Ownership bytes.
+
+    Returns:
+        ``True`` only for an unambiguous Schema 2 PRUNED next-Ownership match.
+    """
+
+    return (
+        pending.schema == FTP_PENDING_SCHEMA
+        and pending.phase is FTPPendingPhase.PRUNED
+        and pending.previous_ownership_hash != pending.next_ownership_hash
+        and ownership_snapshot == pending.next_ownership_hash
+    )
+
+
 def serialize_pending(record: FTPHybridPending) -> bytes:
     """Serialize a Forward Resume marker as deterministic UTF-8 JSON."""
 
@@ -1158,6 +1207,7 @@ __all__ = [
     "FTPRemoteTree",
     "capability_profile_path",
     "inspect_capability_profile",
+    "is_committed_pruned",
     "load_capability_profile",
     "local_manifest_hash",
     "parse_capabilities",
@@ -1165,6 +1215,7 @@ __all__ = [
     "pending_local_manifest_hash",
     "pending_manifest_outputs",
     "pending_path",
+    "pending_stage_root",
     "publish_verified_bytes",
     "probe_and_save_ftp_hybrid_capabilities",
     "probe_ftp_hybrid_capabilities",

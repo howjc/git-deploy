@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -481,6 +482,7 @@ def _deploy_project(
         full=args.full,
         skip_build=args.skip_build,
         check_post_commit_pending=not args.dry_run,
+        approve_recovery=_ftp_recovery_approval(args),
     )
     try:
         if not args.dry_run and (
@@ -585,6 +587,7 @@ def _deploy_workspace(
         full=args.full,
         skip_build=args.skip_build,
         check_post_commit_pending=not args.dry_run,
+        approve_recovery=_ftp_recovery_approval(args),
     )
     pool = SSHConnectionPool()
     try:
@@ -748,6 +751,21 @@ def _confirm_workspace(
     )
     if answer.strip().lower() not in {"y", "yes"}:
         raise ConfigError("deployment cancelled")
+
+
+def _ftp_recovery_approval(args: argparse.Namespace) -> Callable[[str, int], None] | None:
+    """Supply interactive or --yes authorization only for a real deployment."""
+
+    if args.dry_run or args.remote_plan:
+        return None
+
+    def approve(target: str, count: int) -> None:
+        """Confirm the displayed FTP metadata-only recoveries before any write."""
+
+        if not args.yes:
+            _confirm_recovery(target, count, 0, count)
+
+    return approve
 
 
 def _confirm_recovery(

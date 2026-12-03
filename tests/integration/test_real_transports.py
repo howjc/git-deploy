@@ -17,6 +17,7 @@ from pyftpdlib.authorizers import DummyAuthorizer
 from pyftpdlib.handlers import FTPHandler
 from pyftpdlib.servers import FTPServer
 
+from git_deploy import cli, deployer
 from git_deploy.config import TargetConfig, load_config, resolve_target_for_plan
 from git_deploy.deployer import execute_plan
 from git_deploy.doctor import run_doctor
@@ -411,6 +412,109 @@ remote_root = "/public_html/ftp-hybrid"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="local NTFS FTP fixture cannot provide required case-sensitive server semantics")
+@pytest.mark.parametrize("workspace_mode", [False, True], ids=["project", "workspace"])
+def test_cli_auto_closes_committed_pruned_before_new_build(
+    git_project: Path, ftp_server, monkeypatch: pytest.MonkeyPatch, workspace_mode: bool,
+) -> None:
+    """Lose the phase-write reply, replace HEAD and outputs, then run the normal CLI."""
+
+    ftp_root, port = ftp_server
+    _create_hybrid_local_view(git_project)
+    remote = ftp_root / "web"
+    remote.mkdir()
+    config_path = write_config(git_project, f'''
+project_id = "github.com/acme/site"
+[source]
+exclude = ["**"]
+[[outputs]]
+name = "web"
+local = ".deploy/frontend-root"
+remote = "."
+mode = "hybrid"
+[targets.dev]
+protocol = "ftp"
+host = "127.0.0.1"
+port = {port}
+username = "deploy"
+password_env = "TEST_FTP_PASSWORD"
+remote_root = "/web"
+''')
+    config = load_config(config_path)
+    store = StateStore(GitRepository(git_project).common_dir())
+    target = resolve_target_for_plan(config.target("dev"), runtime_dir=store.base)
+    with FTPTransport(target) as transport:
+        save_capability_profile(store.base, probe_ftp_hybrid_capabilities(transport, target))
+    args = ["--config", str(config_path)]
+    if workspace_mode:
+        workspace = git_project.parent / "deploy.workspace.toml"
+        workspace.write_text(
+            f'default_target = "dev"\n[[repositories]]\nname = "site"\npath = "{git_project.name}"\n',
+            encoding="utf-8",
+        )
+        args = ["--workspace", str(workspace)]
+    original_write = deployer._write_ftp_pending
+
+    def interrupt_phase_write(transport, pending) -> None:
+        """Stop after Ownership is durable and before the marker advances."""
+
+        if pending.phase.value == "OWNERSHIP_COMMITTED":
+            raise DeployError("simulated lost phase write")
+        original_write(transport, pending)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(deployer, "_write_ftp_pending", interrupt_phase_write)
+        assert cli.main([*args, "dev", "--full", "--yes"]) != 0
+    marker = remote / ".git-deploy/ftp-hybrid/pending/web.json"
+    old_marker = marker.read_bytes()
+    assert b'"phase":"PRUNED"' in old_marker
+    (git_project / "next.txt").write_text("new commit", encoding="utf-8")
+    head = commit_all(git_project)
+    artifact = git_project / ".deploy/frontend-root/assets/app.js"
+    artifact.write_bytes(b"new build")
+    build_calls = []
+
+    def observe_build(*_args: object) -> None:
+        """The old release must have closed before the new build starts."""
+
+        assert not marker.exists()
+        assert (remote / "assets/app.js").read_bytes() != b"new build"
+        build_calls.append(True)
+
+    monkeypatch.setattr("git_deploy.prepared.run_build", observe_build)
+    assert cli.main([*args, "dev", "--full", "--remote-plan", "--yes"]) != 0
+    assert marker.read_bytes() == old_marker
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    assert cli.main([*args, "dev", "--full"]) != 0
+    assert marker.read_bytes() == old_marker
+    if not workspace_mode:
+        published = remote / "assets/app.js"
+        original = published.read_bytes()
+        published.write_bytes(b"x" * len(original))
+        assert cli.main([*args, "dev", "--full", "--yes"]) != 0
+        assert marker.read_bytes() == old_marker and store.load("dev") is None
+        published.write_bytes(original)
+        hash_file = FTPTransport.hash_file
+        successor = old_marker.replace(b'"phase":"PRUNED"', b'"phase":"OWNERSHIP_COMMITTED"')
+
+        def replace_marker_during_read(ftp, path, *, max_bytes=None):
+            """Model another publisher advancing the marker during a long content proof."""
+            marker.write_bytes(successor)
+            return hash_file(ftp, path, max_bytes=max_bytes)
+
+        with monkeypatch.context() as concurrent:
+            concurrent.setattr(FTPTransport, "hash_file", replace_marker_during_read)
+            assert cli.main([*args, "dev", "--full", "--yes"]) != 0
+        assert marker.read_bytes() == successor and store.load("dev") is None
+        marker.write_bytes(old_marker)
+    assert not build_calls
+    assert cli.main([*args, "dev", "--full", "--yes"]) == 0
+    assert build_calls == [True]
+    state = store.load("dev")
+    assert state is not None and state.last_commit == head
+    assert (remote / "assets/app.js").read_bytes() == b"new build"
+    assert not marker.exists()
+
+
 def test_real_ftp_hybrid_forward_resume_at_publish_prune_state_and_cleanup(
     git_project: Path,
     ftp_server,
@@ -654,7 +758,13 @@ retry_delay = 0
     assert '"phase":"PREPARED"' in pending_file.read_text(encoding="utf-8")
 
     (assets / "changed-during-resume.js").write_text("changed\n", encoding="utf-8")
-    changed = prepare_project("ftp-resume", config_path, None, full=False, skip_build=True)
+    # Normal retries preserve the remaining original files, including on a mismatch.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("git_deploy.prepared.run_build", lambda *_: pytest.fail("rebuilt Pending outputs"))
+        changed = prepare_project(
+            "ftp-resume", config_path, None, full=False, skip_build=False,
+            check_post_commit_pending=True,
+        )
     try:
         with pytest.raises(PlanError, match="Pending Manifest"):
             prepare_remote_plan(changed)

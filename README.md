@@ -238,7 +238,9 @@ git-deploy prod --skip-build --yes
 git-deploy prod --full --yes
 ```
 
-`--dry-run` 默认仍执行构建，但不连接服务器、不写 State；FTP Hybrid 会提示使用 `--remote-plan` 获取精确孤儿列表。`--remote-plan` 与它互斥：同样先 Build/Freeze，但只读 Capability Profile、Ownership、Pending、MLSD 受管树和当前路径类型，完整显示 Adoption/Upload/Delete/RMD Plan，绝不 Probe、上传、删除、执行命令或写远端 Manifest/本地 State。FTP Pending Schema 2 的 `PREPARED`、`FILES_PUBLISHED`、`PRUNED` 仅在 Local Manifest、HEAD、Previous State、Source/Incremental Operation 与配置策略全部匹配后向前收敛；`FILES_PUBLISHED` 不重放普通上传/删除。`OWNERSHIP_COMMITTED`、`STATE_COMPLETE` 使用独立 `--recover`，普通部署会在 Build/Plan 前拒绝；恢复不 Build、不读当前 State、不扫描本地 Hybrid，并始终保存 Marker 中冻结的 State 后再清理 Stage/Marker。`--full` 上传全部当前受管内容；Hybrid 中还显式允许接管当前同名路径，但仍不清空根目录或处理未知内容。
+`--dry-run` 默认仍执行构建，但不连接服务器、不写 State；FTP Hybrid 会提示使用 `--remote-plan` 获取精确孤儿列表。`--remote-plan` 与它互斥：同样先 Build/Freeze，但只读 Capability Profile、Ownership、Pending、MLSD 受管树和当前路径类型，完整显示 Adoption/Upload/Delete/RMD Plan，绝不 Probe、上传、删除、执行命令或写远端 Manifest/本地 State。普通 FTP Hybrid 部署在构建前读取 Pending。对于归属清单（Ownership）已写成目标值的 `PRUNED`，工具按冻结清单核对远端产物；确认旧发布可收尾后保存其 State、清理其 Pending，再构建并发布本次版本。`OWNERSHIP_COMMITTED` 和 `STATE_COMPLETE` 也会在构建前收尾。交互模式先显示并确认旧发布的恢复操作；已有的 `--yes` 同时适用于这一步。`--remote-plan` 遇到这种情况会显示旧发布的恢复计划并在新构建前停止，远端保持只读。
+
+`PREPARED`、`FILES_PUBLISHED` 和归属清单尚未提交的 `PRUNED` 仍需原始产物。普通部署会跳过重建，按原 HEAD、产物清单和操作计划尝试续传；信息不匹配时保留现场。需要单独收尾旧发布时使用 `--recover`。`--full` 上传全部当前受管内容；Hybrid 中还显式允许接管当前同名路径，但仍不清空根目录或处理未知内容。
 
 ### 传输速率与汇总
 
@@ -322,7 +324,7 @@ git-deploy build
 git-deploy build prod  # 可选：只校验每仓都存在 prod 这个名称
 ```
 
-部署前会先完成所有仓库的 Target 校验；非 dry-run 的 FTP Hybrid 会先对全部仓库只读检查后提交 Pending，发现后统一提示 `--recover`，不会启动任何 Build/Plan。随后才执行全部 Build、Local Plan 和上传字节冻结；Hybrid 普通部署再只读完成所有 Remote Ownership Plan，显示包含 Local/Remote Hybrid、Adoption、文件、命令和 Bytes 的 Combined Plan，只确认一次。每仓按“普通文件 → Hybrid → Ownership → 命令 → State → Cleanup”完成后才进入下一仓；相同 Native OpenSSH Endpoint 共用当前命令生命周期内的一条 ControlMaster。
+部署前会先完成所有仓库的 Target 校验；非 dry-run 的 FTP Hybrid 会在第一个仓库构建前检查全部 Pending；实际部署会统一确认可独立收尾的旧发布，依次完成后再开始各仓库的构建。随后才执行全部 Build、Local Plan 和上传字节冻结；Hybrid 普通部署再只读完成所有 Remote Ownership Plan，显示包含 Local/Remote Hybrid、Adoption、文件、命令和 Bytes 的 Combined Plan，只确认一次。每仓按“普通文件 → Hybrid → Ownership → 命令 → State → Cleanup”完成后才进入下一仓；相同 Native OpenSSH Endpoint 共用当前命令生命周期内的一条 ControlMaster。
 
 Workspace 的独立 `build` 命令是纯本地操作：只加载各仓配置并顺序执行 Build，不解析 SSH Alias、不要求 `ssh`/`sftp`、不检查 Git 或远端 Root 所有权。显式附带 Target 时只检查该名称是否在每仓配置中存在。
 

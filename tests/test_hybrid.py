@@ -1442,7 +1442,7 @@ remote_root = "/srv/app"
         raise PlanError("run this target with --recover")
 
     monkeypatch.setattr(
-        "git_deploy.prepared._reject_post_commit_ftp_pending",
+        "git_deploy.prepared._inspect_ftp_pending",
         reject,
     )
     monkeypatch.setattr(
@@ -1852,7 +1852,7 @@ def test_ftp_remote_plan_checks_post_commit_pending_before_build(
         raise PlanError("run this target with --recover")
 
     monkeypatch.setattr(
-        "git_deploy.prepared._reject_post_commit_ftp_pending",
+        "git_deploy.prepared._inspect_ftp_pending",
         reject,
     )
 
@@ -1984,7 +1984,7 @@ def test_workspace_post_commit_pending_gate_checks_all_repositories_before_build
             raise PlanError("run this target with --recover")
 
     monkeypatch.setattr(
-        "git_deploy.workspace._reject_post_commit_ftp_pending",
+        "git_deploy.prepared._inspect_ftp_pending",
         reject_second,
     )
 

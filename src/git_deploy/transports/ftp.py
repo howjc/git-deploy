@@ -8,12 +8,14 @@ import io
 import os
 import re
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PurePosixPath
 
 from git_deploy.config import TargetConfig
 from git_deploy.errors import DeployError
+from git_deploy.manifest import ManifestEntry
 from git_deploy.transports.base import (
     ProgressCallback,
     RemotePathType,
@@ -546,7 +548,31 @@ class FTPTransport(Transport):
             Exact bytes when the MLSD type is File and the bound is respected.
         """
 
-        if max_bytes < 0:
+        output = io.BytesIO()
+        self._receive_file(remote_path, output.write, max_bytes, allow_case_collisions)
+        return output.getvalue()
+
+    def hash_file(self, remote_path: str, *, max_bytes: int | None = None) -> ManifestEntry:
+        """Stream a regular file into SHA256 and return its digest and actual size.
+
+        A frozen size bounds the transfer when available. Older mirror entries can
+        lack a per-file size, so hash their blocks without buffering the entire file.
+        """
+
+        digest = hashlib.sha256()
+        size = self._receive_file(remote_path, digest.update, max_bytes, False)
+        return ManifestEntry(digest.hexdigest(), size)
+
+    def _receive_file(
+        self,
+        remote_path: str,
+        consume: Callable[[bytes], object],
+        max_bytes: int | None,
+        allow_case_collisions: bool,
+    ) -> int:
+        """Deliver typed RETR blocks to consume within the byte limit and return their total."""
+
+        if max_bytes is not None and max_bytes < 0:
             raise DeployError("FTP read max_bytes must be non-negative")
         kind = self.lstat(
             remote_path,
@@ -556,14 +582,16 @@ class FTPTransport(Transport):
             raise DeployError(f"FTP file is missing: {remote_path}")
         if kind is not RemotePathType.FILE:
             raise DeployError(f"FTP path is not a regular file: {remote_path}")
-        output = io.BytesIO()
+        size = 0
 
         def receive(block: bytes) -> None:
-            """Append one RETR block while enforcing the caller's hard limit."""
+            """Check the limit before passing each FTP block to the caller."""
 
-            if output.tell() + len(block) > max_bytes:
+            nonlocal size
+            size += len(block)
+            if max_bytes is not None and size > max_bytes:
                 raise DeployError(f"FTP file exceeds {max_bytes} byte limit: {remote_path}")
-            output.write(block)
+            consume(block)
 
         try:
             self._require_ftp().retrbinary(f"RETR {self._absolute(remote_path)}", receive)
@@ -571,7 +599,7 @@ class FTPTransport(Transport):
             raise
         except ftplib.Error as exc:
             raise DeployError(f"FTP RETR failed for {remote_path}: {exc}") from exc
-        return output.getvalue()
+        return size
 
     def write_bytes(self, remote_path: str, data: bytes) -> None:
         """Upload complete in-memory bytes in binary mode for internal metadata.

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import shutil
 import tempfile
+from collections.abc import Callable, Iterable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,20 +20,27 @@ from git_deploy.deployer import (
 )
 from git_deploy.errors import PlanError, StateError
 from git_deploy.ftp_hybrid import (
+    FTPHybridPending,
     FTPPendingPhase,
+    FTP_PENDING_SCHEMA,
+    is_committed_pruned,
     load_capability_profile,
+    pending_stage_root,
     read_pending,
     validate_remote_root_aliases,
 )
 from git_deploy.git import GitRepository
+from git_deploy.hybrid import read_ownership_snapshot
 from git_deploy.lock import TargetLock
-from git_deploy.manifest import StateStore
+from git_deploy.manifest import StateStore, target_state_hash
 from git_deploy.planner import (
     DeploymentPlan,
     ExplicitRecoveryPlan,
+    FTPRecoveryPlan,
     complete_remote_plan,
     create_recovery_plan,
     create_plan,
+    render_recovery_plan,
     validate_recovery_freshness,
     validate_remote_freshness,
 )
@@ -55,6 +64,7 @@ class PreparedDeployment:
     _temporary: tempfile.TemporaryDirectory[str]
     _lock: TargetLock
     transport: Transport | None = None
+    expected_pending: FTPHybridPending | None = None
     _closed: bool = False
 
     def close(self) -> None:
@@ -107,6 +117,8 @@ def prepare_project(
     prepared_target: TargetConfig | None = None,
     prepared_lock: TargetLock | None = None,
     check_post_commit_pending: bool = False,
+    approve_recovery: Callable[[str, int], None] | None = None,
+    expected_pending: FTPHybridPending | None = None,
 ) -> PreparedDeployment:
     """Preflight, build, plan, and freeze one project under its target lock.
 
@@ -119,8 +131,9 @@ def prepare_project(
         prepared_config: Workspace-preloaded immutable project configuration.
         prepared_target: Workspace-pre-resolved physical target for this project.
         prepared_lock: Workspace lock already acquired before any project Build.
-        check_post_commit_pending: Read FTP metadata before Build and require
-            explicit recovery when remote ownership is already committed.
+        check_post_commit_pending: Inspect FTP Pending before starting a build.
+        approve_recovery: Authorize old release finalization, or None for preview.
+        expected_pending: Interrupted release pinned by workspace preflight.
 
     Returns:
         A locked deployment whose upload bytes cannot change after confirmation.
@@ -140,7 +153,8 @@ def prepare_project(
             target, runtime_dir=state_store.base
         )
         if check_post_commit_pending:
-            _reject_post_commit_ftp_pending(config, resolved_target)
+            interrupted = preflight_ftp_pending(((config, resolved_target),), approve_recovery)
+            expected_pending = interrupted.get(config.path)
         legacy_store = StateStore(repository.git_dir())
         if state_store.migrate_from(legacy_store, target.name):
             print(f"[{name}] Migrated target state to Git common dir.")
@@ -172,7 +186,12 @@ def prepare_project(
                 f"[{name}] target identity changed since the last success; "
                 "review it and rerun with --full"
             )
-        if not skip_build:
+        if expected_pending is not None and repository.head() != expected_pending.head:
+            raise PlanError(
+                f"Pending {expected_pending.deployment_id} ({expected_pending.phase.value}) "
+                f"requires commit {expected_pending.head} and its original outputs; build skipped"
+            )
+        if not skip_build and expected_pending is None:
             run_build(config.build, config.project_root)
             after_build_status = repository.status_porcelain()
             if after_build_status and config.source.require_clean_worktree:
@@ -212,6 +231,7 @@ def prepare_project(
             frozen_bytes,
             temporary,
             lock,
+            expected_pending=expected_pending,
         )
     except BaseException:
         if temporary is not None:
@@ -220,20 +240,76 @@ def prepare_project(
         raise
 
 
-def _reject_post_commit_ftp_pending(config: Config, target: TargetConfig) -> None:
-    """Stop a normal FTP deployment before Build when frozen recovery is authoritative.
+def preflight_ftp_pending(
+    projects: Iterable[tuple[Config, TargetConfig]],
+    approve_recovery: Callable[[str, int], None] | None,
+) -> dict[Path, FTPHybridPending]:
+    """Inspect all locked targets before Build. Return markers requiring the original outputs.
 
-    Args:
-        config: Loaded project configuration containing the Hybrid mapping.
-        target: Resolved physical target used to read protected metadata.
-
-    Returns:
-        ``None`` when no post-commit FTP Pending marker exists.
+    A preview has no approval callback. A normal deployment confirms the group of old
+    releases separately, then continues with its ordinary build and deployment plan.
     """
+
+    interrupted: dict[Path, FTPHybridPending] = {}
+    recoveries: list[tuple[FTPRecoveryPlan, StateStore]] = []
+    for config, target in projects:
+        record = _inspect_ftp_pending(config, target)
+        if isinstance(record, FTPRecoveryPlan):
+            recoveries.append((record, StateStore(GitRepository(config.project_root).common_dir())))
+        elif record is not None:
+            interrupted[config.path] = record
+            print(f"Resuming {record.deployment_id} from {record.phase.value} using existing outputs")
+    if not recoveries:
+        return interrupted
+    for plan, _ in recoveries:
+        print(render_recovery_plan(plan))
+    if approve_recovery is None:
+        raise PlanError(
+            "FTP Pending requires finalization before Build; a normal deployment will "
+            "offer automatic recovery, or run this target with --recover"
+        )
+
+    with ExitStack() as stack:
+        sessions: list[tuple[FTPRecoveryPlan, StateStore, FTPTransport]] = []
+        for plan, store in recoveries:
+            pending = plan.pending
+            if pending.schema != FTP_PENDING_SCHEMA:
+                raise PlanError("cannot automatically finalize this Pending; inspect with --recover")
+            state_hash = target_state_hash(store.load(plan.target.name))
+            if state_hash not in {pending.previous_state_hash, target_state_hash(pending.next_state)}:
+                raise PlanError("local State conflicts with the frozen FTP Pending; inspect before retry")
+            transport = stack.enter_context(create_transport(plan.target))
+            if not isinstance(transport, FTPTransport):
+                raise PlanError("FTP automatic recovery requires FTPTransport")
+            sessions.append((plan, store, transport))
+        approve_recovery(sessions[0][0].target.name, len(sessions))
+        if len(sessions) > 1:
+            # Review every workspace target before the first recovery writes.
+            for plan, store, transport in sessions:
+                validate_recovery_freshness(plan, transport, store)
+        for plan, store, transport in sessions:
+            execute_recovery_plan(plan, store, transport, verbose=False)
+            # Recovery can report a cleanup warning after State has committed.
+            # Never start a new build while its predecessor still has a live marker.
+            transport.refresh_remote_metadata()
+            remaining = read_pending(
+                transport, project_id=plan.project_id, mapping=plan.mapping,
+                remote=plan.remote, target=plan.target,
+            )
+            if remaining is not None:
+                raise PlanError(f"FTP Pending {remaining.deployment_id} remains after recovery; retry")
+            print(f"Finalized FTP deployment {plan.pending.deployment_id} before Build")
+    return interrupted
+
+
+def _inspect_ftp_pending(
+    config: Config, target: TargetConfig,
+) -> FTPHybridPending | FTPRecoveryPlan | None:
+    """Read one target and distinguish a local forward resume from independent recovery."""
 
     hybrid_outputs = tuple(item for item in config.outputs if item.mode == "hybrid")
     if target.protocol != "ftp" or not hybrid_outputs:
-        return
+        return None
     if len(hybrid_outputs) != 1 or config.project_id is None:
         raise PlanError(
             "FTP Hybrid pending preflight requires one mapping and project_id"
@@ -264,14 +340,22 @@ def _reject_post_commit_ftp_pending(config: Config, target: TargetConfig) -> Non
             remote=output.remote.as_posix(),
             target=target,
         )
-        if pending is not None and pending.phase in {
-            FTPPendingPhase.OWNERSHIP_COMMITTED,
-            FTPPendingPhase.STATE_COMPLETE,
-        }:
-            raise PlanError(
-                "FTP Hybrid remote Ownership is already committed for a frozen Pending "
-                "deployment; run this target with --recover before starting a new deployment"
+        if pending is None:
+            return None
+        pending_stage_root(pending)
+        if pending.phase is FTPPendingPhase.PRUNED:
+            _, ownership = read_ownership_snapshot(
+                transport, project_id=config.project_id, mapping=output.name,
+                remote=output.remote.as_posix(),
             )
+            if not is_committed_pruned(pending, ownership):
+                return pending
+        elif pending.phase not in {FTPPendingPhase.OWNERSHIP_COMMITTED, FTPPendingPhase.STATE_COMPLETE}:
+            return pending
+        plan = create_recovery_plan(config, target, transport)
+        if not isinstance(plan, FTPRecoveryPlan) or plan.pending != pending:
+            raise PlanError("FTP Pending changed during automatic recovery planning; retry")
+        return plan
     finally:
         transport.close()
 
@@ -308,6 +392,10 @@ def prepare_remote_plan(
                 prepared.config,
                 transport,
             )
+            if prepared.expected_pending is not None:
+                hybrid = prepared.plan.hybrid
+                if hybrid is None or hybrid.ftp is None or hybrid.ftp.pending != prepared.expected_pending:
+                    raise PlanError("FTP Pending changed after Build was skipped; rerun the deployment")
         else:
             transport.root_exists()
         prepared.transport = transport
